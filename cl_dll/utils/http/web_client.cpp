@@ -42,6 +42,13 @@ struct TransferCtx
     bool tooBig = false;
 };
 
+struct CaFileStatus
+{
+    bool exists = false;
+    uintmax_t size = 0;
+    long long ageSec = -1;
+};
+
 static std::string FormatMhttpError(mhttp_error code, const char* msg)
 {
     std::string s = mhttp_strerror(code);
@@ -138,20 +145,34 @@ static int IsCancelledCallback(void* user)
     return 0;
 }
 
-static long long CaFileAgeSec(const std::string& path)
+static CaFileStatus QueryCaFileStatus(const std::string& path)
 {
+    CaFileStatus out;
+    if (path.empty())
+        return out;
+
     std::error_code ec;
 
     const uintmax_t size = fs::file_size(path, ec);
     if (ec || size == 0)
-        return -1;
+        return out;
 
     const auto ft = fs::last_write_time(path, ec);
     if (ec)
-        return -1;
+        return out;
 
     const long long age = (long long)std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - ft).count();
-    return age > 0 ? age : 0;
+
+    out.exists = true;
+    out.size = size;
+    out.ageSec = age > 0 ? age : 0;
+    return out;
+}
+
+static long long ComputeNextCaCheck(long long now, long long maxAgeSec, const CaFileStatus& file)
+{
+    const long long secondsUntilNextCheck = (file.exists && file.ageSec >= 0 && file.ageSec < maxAgeSec) ? (maxAgeSec - file.ageSec) : maxAgeSec;
+    return now + secondsUntilNextCheck;
 }
 
 WebClient::WebClient()
@@ -201,19 +222,25 @@ static std::string FormatDuration(long long totalSec)
 void WebClient::PrintInfo() const
 {
     std::string caPath;
+    long long nextCheck = 0;
     {
         std::lock_guard<std::mutex> lock(m_caCertMutex);
         caPath = m_caCertPath.empty() ? GetCaCertPath() : m_caCertPath;
+        nextCheck = m_nextCaCheck.load(std::memory_order_relaxed);
     }
 
     const std::string systemSource = mhttp_ca_system_source();
     const bool usingSystemCa = !systemSource.empty();
+    const int certCount = mhttp_ca_cert_count();
+    const bool caReady = mhttp_ca_ready() != 0;
+
+    m_caCertReady.store(caReady, std::memory_order_release);
 
     gEngfuncs.Con_Printf("WebClient:\n");
     gEngfuncs.Con_Printf("  %s\n", MHTTP_VERSION);
     gEngfuncs.Con_Printf("  %s\n", mhttp_tls_version());
-    gEngfuncs.Con_Printf("  ca verify: %s\n", m_caCertReady.load(std::memory_order_relaxed) ? "ON" : "OFF");
-    gEngfuncs.Con_Printf("  ca certs loaded: %d\n", mhttp_ca_cert_count());
+    gEngfuncs.Con_Printf("  ca verify: %s\n", caReady ? "ON" : "OFF");
+    gEngfuncs.Con_Printf("  ca certs loaded: %d\n", certCount);
 
     if (usingSystemCa)
     {
@@ -222,23 +249,22 @@ void WebClient::PrintInfo() const
         return;
     }
 
-    std::error_code ec;
-    const long long ageSec = CaFileAgeSec(caPath);
-    const uintmax_t fileSize = ageSec >= 0 ? fs::file_size(caPath, ec) : 0;
-
+    const CaFileStatus file = QueryCaFileStatus(caPath);
     const long long now = (long long)time(nullptr);
-    const long long nextCheckSec = m_nextCaCheck.load(std::memory_order_relaxed) - now;
+    const long long nextCheckSec = (nextCheck == LLONG_MAX) ? -1 : (nextCheck - now);
 
     gEngfuncs.Con_Printf("  ca source: downloaded bundle\n");
     gEngfuncs.Con_Printf("  ca url: %s\n", mhttp_ca_download_url());
     gEngfuncs.Con_Printf("  ca path: %s\n", caPath.c_str());
 
-    if (ageSec >= 0)
-        gEngfuncs.Con_Printf("  ca age: %s (%zu bytes)\n", FormatDuration(ageSec).c_str(), (size_t)fileSize);
+    if (file.exists)
+        gEngfuncs.Con_Printf("  ca age: %s (%zu bytes)\n", FormatDuration(file.ageSec).c_str(), (size_t)file.size);
     else
         gEngfuncs.Con_Printf("  ca file: not found\n");
 
-    if (nextCheckSec > 0)
+    if (nextCheck == LLONG_MAX)
+        gEngfuncs.Con_Printf("  ca next check: never\n");
+    else if (nextCheckSec > 0)
         gEngfuncs.Con_Printf("  ca next check: in %s\n", FormatDuration(nextCheckSec).c_str());
     else
         gEngfuncs.Con_Printf("  ca next check: pending\n");
@@ -264,12 +290,13 @@ std::string WebClient::GetCaCertPath() const
 void WebClient::EnsureCaCertificate() const
 {
     const long long now = (long long)time(nullptr);
-    if (now < m_nextCaCheck.load(std::memory_order_relaxed))
+    if (now < m_nextCaCheck.load(std::memory_order_acquire))
         return;
 
     std::lock_guard<std::mutex> lock(m_caCertMutex);
 
-    if (now < m_nextCaCheck.load(std::memory_order_relaxed))
+    const long long lockedNow = (long long)time(nullptr);
+    if (lockedNow < m_nextCaCheck.load(std::memory_order_relaxed))
         return;
 
     if (m_caCertPath.empty())
@@ -277,14 +304,14 @@ void WebClient::EnsureCaCertificate() const
 
     gEngfuncs.Con_Printf("[WebClient] Checking CA certificate...\n");
 
-    if (mhttp_load_system_ca() == MHTTP_OK)
+    if (mhttp_load_system_ca() == MHTTP_OK && mhttp_ca_ready())
     {
-        m_caCertReady.store(true, std::memory_order_relaxed);
+        m_caCertReady.store(true, std::memory_order_release);
 
         gEngfuncs.Con_Printf("[WebClient] Using system CA certificates from: %s\n", mhttp_ca_system_source());
         gEngfuncs.Con_Printf("[WebClient] SSL certificate verification is ENABLED\n");
 
-        m_nextCaCheck.store(LLONG_MAX, std::memory_order_relaxed);
+        m_nextCaCheck.store(LLONG_MAX, std::memory_order_release);
         return;
     }
 
@@ -295,17 +322,15 @@ void WebClient::EnsureCaCertificate() const
     const mhttp_error err = mhttp_ca_update(m_caCertPath.c_str(), (int)maxAgeSec);
     const bool ready = (err == MHTTP_OK) && mhttp_ca_ready();
 
-    m_caCertReady.store(ready, std::memory_order_relaxed);
+    m_caCertReady.store(ready, std::memory_order_release);
 
     if (ready)
         gEngfuncs.Con_Printf("[WebClient] SSL certificate verification is ENABLED using '%s'\n", m_caCertPath.c_str());
     else
         gEngfuncs.Con_Printf("[WebClient] SSL certificate verification is DISABLED (no valid CA bundle)\n");
 
-    const long long ageSec = CaFileAgeSec(m_caCertPath);
-    const long long secondsUntilNextCheck = (ageSec >= 0 && ageSec < maxAgeSec) ? (maxAgeSec - ageSec) : maxAgeSec;
-
-    m_nextCaCheck.store(now + secondsUntilNextCheck, std::memory_order_relaxed);
+    const CaFileStatus file = QueryCaFileStatus(m_caCertPath);
+    m_nextCaCheck.store(ComputeNextCaCheck(lockedNow, maxAgeSec, file), std::memory_order_release);
 }
 
 HttpResponse WebClient::Get(const std::string& url, long timeoutSec) const
